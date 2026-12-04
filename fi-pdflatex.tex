@@ -215,6 +215,60 @@ Disk encryption is the use case where the traditional Crypto API cannot be avoid
 
 Making the mode available to \texttt{fscrypt} would additionally require adding it to \texttt{fscrypt} itself, which supports a fixed set of modes~\cite{noauthor_filesystem-level_nodate}. This way it can be requested by name by \texttt{dm-crypt}, \texttt{fscrypt} and the tools built on top of them, while the library functions remain available for direct use by other in-kernel code.
 
+\chapter{how ddd-aes works}
+something on higher level about how the algorithm encrypts 
+
+\chapter{Reference cipher integration}
+
+The actual integration or porting of the reference version \cite{noauthor_intelddd-aes_2026} consists of 2 separate steps. Firstly, the modification of the actual code of cipher, and secondly the test.
+
+should mention somewhere on which kernel im working (7.2) as location of function in library changes
+
+\section{Cipher code changes}
+
+In the kernel, we cannot work with standard libraries like in user-space code, because kernel is not linked to glibc like most user-space programs. In fact glibc depends on the kernel. So we must use kernel headers and its interface to work. These are prefixed with \texttt{linux/}. Changes include different types, availability of functions, their typing and more.
+
+For our implementations there are also benefits, from crypto library where we are trying to integrate our cipher. Reference implementation does not have dependencies on other cipher and thus, needs to implement them itself. In our case we can use what is already available in kernel and replace the reference implementations of cipher with kernel ones.
+
+Important parts that can be sourced from the kernel crypto library are the following:
+\begin{itemize}
+    \item zeroizing memory
+    \item Polyval hash function
+    \item 128-bit multiplication
+    \item AES
+\end{itemize}
+
+one by one:
+
+Zeroization of the memory is important in the cryptographic context, due to handling sensitive information such as keys and hash context structures. This data must be loaded into memory for a program to be able to work with it. After is not needed, its crutial to pass the region of the memory with other data, in this case zeroes. This way it won't linger in heap or stack after its needed and where it could be leaked through memory disclosure vulnerabilities, crash dumps, or cold-boot attacks~\cite{noauthor_crypto_nodate}.
+
+In our case, we will use \texttt{memzero\_explicit} function, to clear memory regions with sensitive information. Unlike \texttt{memset}, it cannot be optimized out by the compiler. In our case, it maps 1 to 1 to function call used by reference implementation, which uses user-space version of the same function and offers compatibility with Windows. We will not need that, so all call can be just replaced with kernel function with the same arguments. 
+
+
+ddd-Aes builds on existing cryptographic algorithms. Apart from obvious use of AES, it also uses a Polyval polynomial hash function. Reference implements this by themselves, but we can use kernel implementation. Kernel is however subject to continuous change so where to find this implementation is dependent on the version of the kernel used. To find the headers necessary, one can use command similar to this: 
+\begin{lstlisting}[language=bash]
+grep -rn "polyval" /usr/src/linux-headers-<kernelVersion>-common/include/crypto/
+\end{lstlisting}
+
+Replacing this call is not as simple as before. Keys and hash context need to be initialized first. Then we update the polyval context, same way as the reference implementation. Kernel version does not have parameter to choose, if we want to compute whole value or just update context. These are separate functions, so we just call the update function for both cases and finalize computation at the end. After writing the tag out, all sensitive data are zeroed.
+
+
+multiplication
+
+aes
+ 
+
+recap of what changed from the reference user-space version goes here
+
+\section{Kernel unit testing framework}
+
+The reference implementation also include tests and code to generate more test vectors for the cipher. Its important that these are also included in final implementation to ensure correctness, since cipher text of the properly implemented cipher and one that flawed version produces, both look like nonsense to human eye, but one can be far less secure. 
+
+Reference includes tests, both for the normal and also for negative inputs/failing paths. To integrate them to a kernel, I will use Kernel unit testing framework~(KUnit)~\cite{noauthor_kunit_nodate}. It was introduced to kernel from version 5.5 and expanded since then. It follow white-box testing approach, runs in kernel space and can even test static functions.
+
+\section{Integration and testing}
+
+In this section , I will go over how to load code into a kernel and how to run the tests on selected kernel version.
 
 
 \printbibliography[heading=bibintoc] %% Print the bibliography.
