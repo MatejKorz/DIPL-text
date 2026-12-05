@@ -228,22 +228,25 @@ should mention somewhere on which kernel im working (7.2) as location of functio
 
 In the kernel, we cannot work with standard libraries like in user-space code, because kernel is not linked to glibc like most user-space programs. In fact glibc depends on the kernel. So we must use kernel headers and its interface to work. These are prefixed with \texttt{linux/}. Changes include different types, availability of functions, their typing and more.
 
+
 For our implementations there are also benefits, from crypto library where we are trying to integrate our cipher. Reference implementation does not have dependencies on other cipher and thus, needs to implement them itself. In our case we can use what is already available in kernel and replace the reference implementations of cipher with kernel ones.
 
-Important parts that can be sourced from the kernel crypto library are the following:
-\begin{itemize}
-    \item zeroizing memory
-    \item Polyval hash function
-    \item 128-bit multiplication
-    \item AES
-\end{itemize}
+Variable types for kernel are defined in \texttt{linux/types.h} these include most of the standard fixed width types with shorter naming that ussual. For our case, its jsut the matter of changing the type names for the same sized and signed type from this list.
 
-one by one:
+TODO error msg output
+
+TODO return values
 
 Zeroization of the memory is important in the cryptographic context, due to handling sensitive information such as keys and hash context structures. This data must be loaded into memory for a program to be able to work with it. After is not needed, its crutial to pass the region of the memory with other data, in this case zeroes. This way it won't linger in heap or stack after its needed and where it could be leaked through memory disclosure vulnerabilities, crash dumps, or cold-boot attacks~\cite{noauthor_crypto_nodate}.
 
 In our case, we will use \texttt{memzero\_explicit} function, to clear memory regions with sensitive information. Unlike \texttt{memset}, it cannot be optimized out by the compiler. In our case, it maps 1 to 1 to function call used by reference implementation, which uses user-space version of the same function and offers compatibility with Windows. We will not need that, so all call can be just replaced with kernel function with the same arguments. 
 
+Important parts that can be sourced from the kernel crypto library are the following:
+\begin{itemize}
+    \item Polyval hash function
+    \item 128-bit multiplication
+    \item AES
+\end{itemize}
 
 ddd-Aes builds on existing cryptographic algorithms. Apart from obvious use of AES, it also uses a Polyval polynomial hash function. Reference implements this by themselves, but we can use kernel implementation. Kernel is however subject to continuous change so where to find this implementation is dependent on the version of the kernel used. To find the headers necessary, one can use command similar to this: 
 \begin{lstlisting}[language=bash]
@@ -253,12 +256,16 @@ grep -rn "polyval" /usr/src/linux-headers-<kernelVersion>-common/include/crypto/
 Replacing this call is not as simple as before. Keys and hash context need to be initialized first. Then we update the polyval context, same way as the reference implementation. Kernel version does not have parameter to choose, if we want to compute whole value or just update context. These are separate functions, so we just call the update function for both cases and finalize computation at the end. After writing the tag out, all sensitive data are zeroed.
 
 
-multiplication
+The reference implementation contains a function \texttt{times\_2()}, which multiplies a 128-bit block by two. However, this is not integer multiplication, but multiplication by the element $x$ in the finite field $\mathrm{GF}(2^{128})$ defined by the following polynomial $x^{128} + x^7 + x^2 + x + 1$~\cite{dworkin_recommendation_2010,broz_xts_2025}. In practice, the whole block is shifted left by one bit and, if the bit shifted out was set, the constant \texttt{0x87} is XORed into the lowest byte, which is the reduction by the field polynomial. Unlike integer doubling, no information is lost, so the operation is invertible. The same doubling is used in XEX~\cite{rogaway_efficient_2004} and in XTS~\cite{dworkin_recommendation_2010}.
 
-aes
+The reference implementation uses Streaming SIMD Extensions (SSE) instructions to load and store the results of the multiplication (\texttt{\_mm\_storeu\_si128} and \texttt{\_mm\_loadu\_si128})~\cite{intel_corporation_intel_2026}. SIMD intrinsics cannot be used in kernel code in the same way, because the kernel is compiled without SIMD instructions and does not save the vector registers. They would need to be enclosed in the floating-point (FP) critical section~\cite{noauthor_floating-point_nodate}. The kernel instead provides ready-made helpers for multiplication by $x$ in \texttt{crypto/gf128mul.h}. 
+
+They come in multiple variants, which differ only in order of how the bits and bytes of the element are mapped to memory. The reference \texttt{times\_2()} treats the block as a little-endian 128-bit number with the low word first, which is the convention of \texttt{gf128mul\_x\_ble()} that XTS uses. We therefore replace the body of \texttt{times\_2()} with a call to this function. Because the bit and byte order must match the reference exactly, the replacement must be later verified with test vectors generated on original implementation.
+
+
+Last replacement is again already implemented in kernel crypto library, in the for of AES encryption. Reference defines few constants linked to the AES used , such as \texttt{BLOCKSIZE\_BYTES} and \texttt{KEYSIZE\_BYTES}, which represent size of AES block or size of key respectively. We will use constant directly from \texttt{crypto/aes.h} directly: \texttt{AES\_BLOCK\_SIZE} for block size and \texttt{AES\_KEYSIZE\_128} for size of key. Rest of the function rewrite is pretty similar to the original, replacing calls for key scheduling of AES for \texttt{aes\_prepareenckey} and \texttt{aes\_encrypt} to encrypt the block. Also SEE2 instruction are replaced like before. Since unaligned access to the memory happens in preparation of \texttt{W||B} value, we will use kernel function meant for this purpose from \texttt{linux/unaligned.h}~\cite{noauthor_unaligned_nodate}.
  
 
-recap of what changed from the reference user-space version goes here
 
 \section{Kernel unit testing framework}
 
