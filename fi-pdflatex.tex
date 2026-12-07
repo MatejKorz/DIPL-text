@@ -220,9 +220,10 @@ something on higher level about how the algorithm encrypts
 
 \chapter{Reference cipher integration}
 
-The actual integration or porting of the reference version \cite{noauthor_intelddd-aes_2026} consists of 2 separate steps. Firstly, the modification of the actual code of cipher, and secondly the test.
+The actual integration or porting of the reference version \cite{noauthor_intelddd-aes_2026} consists of 3 separate steps. Firstly, the modification of the actual code of cipher, secondly the test and finally loading it into the kernel itself. 
 
-should mention somewhere on which kernel im working (7.2) as location of function in library changes
+All the work will be done inside the virtual machine (VM), to prevent bad kernel code from crashing or corrupting the host machine. Inside the VM will be running Debian 12, with the newer 7.2 kernel installed through \texttt{trixie-backports}. 
+TODO reasons like growth of library from 6.17 including the hash function 
 
 \section{Cipher code changes}
 
@@ -231,15 +232,16 @@ In the kernel, we cannot work with standard libraries like in user-space code, b
 
 For our implementations there are also benefits, from crypto library where we are trying to integrate our cipher. Reference implementation does not have dependencies on other cipher and thus, needs to implement them itself. In our case we can use what is already available in kernel and replace the reference implementations of cipher with kernel ones.
 
-Variable types for kernel are defined in \texttt{linux/types.h} these include most of the standard fixed width types with shorter naming that ussual. For our case, its jsut the matter of changing the type names for the same sized and signed type from this list.
+Variable types for kernel are defined in \texttt{linux/types.h} these include most of the standard fixed width types with shorter naming that usual. For our case, its just the matter of changing the type names for the same sized and signed type from this list.
 
-TODO error msg output
+Small change also happens in return values of the functions. Following the kernel coding style~\cite{noauthor_linux_nodate}, functions that are an action or an imperative command, should return integer error code. It is mostly just replacing the magic \texttt{-1} return values with appropriate error-code integer from \texttt{linux/errno.h}, to follow the convention.
 
-TODO return values
+Return values are closely connected to the error messages printing. Since we cannot use regular \texttt{printf} function inside the kernel code, we can again refer to coding style guide and use calls from \texttt{linux/printk.h}. Our library code is not associated with a particular device, so function from \texttt{pr\_xxx} are a right choice. Argument can be made for both \texttt{pr\_err} and \texttt{pr\_debug} in case of printing messages for incorrect inputs. During development we kept the \texttt{pr\_err} function to always have messages printed, but in production setting I would replace this for the debug version or remove at all.
+
 
 Zeroization of the memory is important in the cryptographic context, due to handling sensitive information such as keys and hash context structures. This data must be loaded into memory for a program to be able to work with it. After is not needed, its crutial to pass the region of the memory with other data, in this case zeroes. This way it won't linger in heap or stack after its needed and where it could be leaked through memory disclosure vulnerabilities, crash dumps, or cold-boot attacks~\cite{noauthor_crypto_nodate}.
 
-In our case, we will use \texttt{memzero\_explicit} function, to clear memory regions with sensitive information. Unlike \texttt{memset}, it cannot be optimized out by the compiler. In our case, it maps 1 to 1 to function call used by reference implementation, which uses user-space version of the same function and offers compatibility with Windows. We will not need that, so all call can be just replaced with kernel function with the same arguments. 
+In our case, we will use \texttt{memzero\_explicit} function, to clear memory regions with sensitive information. Unlike \texttt{memset}, it cannot be optimized out by the compiler. It maps exactly to function call used by reference implementation, which uses user-space version of the same function and offers compatibility with Windows. We will not need that, so all call can be just replaced with kernel function with the same arguments. 
 
 Important parts that can be sourced from the kernel crypto library are the following:
 \begin{itemize}
@@ -265,17 +267,31 @@ They come in multiple variants, which differ only in order of how the bits and b
 
 Last replacement is again already implemented in kernel crypto library, in the for of AES encryption. Reference defines few constants linked to the AES used , such as \texttt{BLOCKSIZE\_BYTES} and \texttt{KEYSIZE\_BYTES}, which represent size of AES block or size of key respectively. We will use constant directly from \texttt{crypto/aes.h} directly: \texttt{AES\_BLOCK\_SIZE} for block size and \texttt{AES\_KEYSIZE\_128} for size of key. Rest of the function rewrite is pretty similar to the original, replacing calls for key scheduling of AES for \texttt{aes\_prepareenckey} and \texttt{aes\_encrypt} to encrypt the block. Also SEE2 instruction are replaced like before. Since unaligned access to the memory happens in preparation of \texttt{W||B} value, we will use kernel function meant for this purpose from \texttt{linux/unaligned.h}~\cite{noauthor_unaligned_nodate}.
  
-
-
 \section{Kernel unit testing framework}
 
 The reference implementation also include tests and code to generate more test vectors for the cipher. Its important that these are also included in final implementation to ensure correctness, since cipher text of the properly implemented cipher and one that flawed version produces, both look like nonsense to human eye, but one can be far less secure. 
 
-Reference includes tests, both for the normal and also for negative inputs/failing paths. To integrate them to a kernel, I will use Kernel unit testing framework~(KUnit)~\cite{noauthor_kunit_nodate}. It was introduced to kernel from version 5.5 and expanded since then. It follow white-box testing approach, runs in kernel space and can even test static functions.
+Reference includes tests, both for the normal and also for negative inputs/failing paths. To integrate them to a kernel, we will use Kernel unit testing framework~(KUnit)~\cite{noauthor_kunit_nodate}. KUnit was introduced to kernel from version 5.5 and expanded since then. It follow white-box testing approach, runs in kernel space and can even test static functions.
+
+KUnit tests are ordinary C functions that take a pointer to \texttt{struct kunit} as their only argument. Individual test cases are listed in an array of \texttt{struct kunit\_case} using the \texttt{KUNIT\_CASE} macro, and the array is grouped into a test suite described by \texttt{struct kunit\_suite}, which is registered with \texttt{kunit\_test\_suite()}~\cite{noauthor_kunit_nodate}. 
+Inside a test case, results are checked with the \texttt{KUNIT\_EXPECT\_*} and \texttt{KUNIT\_ASSERT\_*} macros. A failed expectation marks the test as failed but lets it continue, whereas a failed assertion aborts the current test case immediately. Because the tests are compiled into the kernel or built as a loadable module together with the code under test, they run in kernel space and can call internal functions directly. The results are printed to the kernel log in the KTAP format. The tests run either automatically at boot when built in, or when the module is loaded. Alternatively, the \texttt{kunit.py} wrapper script can build the kernel and run the suites under User-Mode Linux or QEMU and show a summary of the results.
+
+For the reference testing, we will use parametrized testing. Multiple input parameters are registered with the KUnit using \texttt{KUNIT\_ARRAY\_PARAM\_DESC}, which then automatically runs all of the cases on specified function with \texttt{KUNIT\_CASE\_PARAM}. Usage is otherwise exactly same as a single case tests. This is a great fit for all of the tests written in the reference and also more maintainable that one long function with all of the calls, like the reference uses.
+
+Reference also tests its internal function \texttt{xor\_h} which mainly computes the Polyval hashes. Ideally, we would like to keep all internal function static, because we do not want to expose them by header file to use in library. On the other hand, with static declaration, we are unable to include and test them in separate file. Reference solves this by defining a macro \texttt{TEST\_INTERNAL\_FN\_ACCESS} during compilation, that enables the tests and defined the function in the header. We can use similar mechanic, that is directly included in KUnit for testing static functions~\cite{noauthor_writing_nodate}. Definitions of functions are prefixed with \texttt{VISIBLE\_IF\_KUNIT} and after exported \texttt{EXPORT\_SYMBOL\_IF\_KUNIT}. Also there conditional declaration in header file using macro:
+\begin{lstlisting}[language=c]
+    #if IS_ENABLED(CONFIG_KUNIT)
+        <declaration here>
+    #endif
+\end{lstlisting}
+
+These functions are then exposed and tested only if KUnit is enabled, otherwise the symbols are kept static. In the test file, they are included with \texttt{MODULE\_IMPORT\_NS("EXPORTED\_FOR\_KUNIT\_TESTING");}
 
 \section{Integration and testing}
 
-In this section , I will go over how to load code into a kernel and how to run the tests on selected kernel version.
+TODO wrapper for the library functions
+
+With the code and tests ready, what remains is to load them inside the kernel and run them. 
 
 
 \printbibliography[heading=bibintoc] %% Print the bibliography.
